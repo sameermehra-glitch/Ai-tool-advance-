@@ -1,7 +1,6 @@
 # src/core/video_service.py
 import asyncio
 import json
-import os
 import random
 import subprocess
 import uuid
@@ -26,6 +25,7 @@ from src.db.models import SessionLocal, VideoHistory
 # Helper – ffmpeg command wrapper
 # --------------------------------------------------------------------------- #
 def _run_ffmpeg(*args: str) -> subprocess.CompletedProcess:
+    """Run ffmpeg with ``-y`` (overwrite) and raise on error."""
     return subprocess.run(
         ["ffmpeg", "-y", *args],
         stdout=subprocess.PIPE,
@@ -35,12 +35,14 @@ def _run_ffmpeg(*args: str) -> subprocess.CompletedProcess:
 
 
 def _extract_thumbnail(video_path: Path) -> Path:
+    """Grab a single frame (1 s) as JPEG thumbnail."""
     thumb = video_path.with_name(video_path.stem + "_thumb.jpg")
     _run_ffmpeg("-i", str(video_path), "-ss", "00:00:01", "-vframes", "1", str(thumb))
     return thumb
 
 
 def _add_audio(video_path: Path, audio_path: Path) -> Path:
+    """Mix an audio track (tts / bgm) with the video."""
     out = video_path.with_name(video_path.stem + "_withaudio.mp4")
     _run_ffmpeg(
         "-i",
@@ -58,13 +60,14 @@ def _add_audio(video_path: Path, audio_path: Path) -> Path:
 
 
 def _add_subtitles(video_path: Path, srt_path: Path) -> Path:
+    """Burn SRT subtitles into the video."""
     out = video_path.with_name(video_path.stem + "_sub.mp4")
     _run_ffmpeg("-i", str(video_path), "-vf", f"subtitles={srt_path}", str(out))
     return out
 
 
 def _upscale(video_path: Path) -> Path:
-    """Very naive up‑scale – just linear scaling for demo."""
+    """Simple 1080p up‑scale using Lanczos filter (demo‑purpose)."""
     out = video_path.with_name(video_path.stem + "_upscaled.mp4")
     _run_ffmpeg(
         "-i",
@@ -80,6 +83,7 @@ def _upscale(video_path: Path) -> Path:
 # Rate‑limit helpers
 # --------------------------------------------------------------------------- #
 def _check_quota() -> None:
+    """Raise if the daily free‑tier quota has been exhausted."""
     counter = get_daily_counter()
     if counter["count"] >= DAILY_CALL_LIMIT:
         raise RuntimeError(
@@ -88,6 +92,7 @@ def _check_quota() -> None:
 
 
 def _increment_quota() -> None:
+    """Increment the persisted daily‑call counter."""
     counter = get_daily_counter()
     counter["count"] += 1
     save_daily_counter(counter)
@@ -97,10 +102,14 @@ def _increment_quota() -> None:
 # Replicate async wrapper (model: animate‑diffusion)
 # --------------------------------------------------------------------------- #
 async def _run_replicate(prompt: str, seed: int) -> dict:
+    """
+    Calls the public ``stability‑ai/animate‑diffusion`` model.
+    The version hash is the latest public version as of the repo creation.
+    """
     model = replicate.models.get("stability-ai/animate-diffusion")
     version = model.versions.get(
         "c0c4c8e5e9e5f5d5d7c9c5f5c8d5e8a5"
-    )  # public version at time of writing
+    )  # keep‑updated if Replicate changes it
     inputs = {
         "prompt": prompt,
         "seed": seed,
@@ -111,9 +120,8 @@ async def _run_replicate(prompt: str, seed: int) -> dict:
     }
 
     loop = asyncio.get_event_loop()
-    prediction = await loop.run_in_executor(
-        None, lambda: version.predict(**inputs)
-    )
+    # ``predict`` is a blocking call → run it in a thread pool
+    prediction = await loop.run_in_executor(None, lambda: version.predict(**inputs))
     return prediction
 
 
@@ -129,13 +137,26 @@ async def generate_video(
     upscale: bool = False,
 ) -> Tuple[Path, Path]:
     """
-    Returns (final_video_path, thumbnail_path)
+    Generate a video from *prompt* and return a tuple:
+
+        (final_video_path, thumbnail_path)
+
+    The function:
+    1️⃣  checks daily quota,
+    2️⃣  calls Replicate,
+    3️⃣  optionally adds TTS, background music, subtitles and up‑scale,
+    4️⃣  extracts a thumbnail,
+    5️⃣  caches the result,
+    6️⃣  writes a DB entry for history.
     """
+    # -------------------------------------------------
+    # 0️⃣  Quota & seed handling
+    # -------------------------------------------------
     _check_quota()
     seed = seed or random.randint(0, 2**32 - 1)
 
     # -------------------------------------------------
-    # Cache key – deterministic for identical requests
+    # 1️⃣  Build deterministic cache key
     # -------------------------------------------------
     cache_key = json.dumps(
         {
@@ -150,10 +171,11 @@ async def generate_video(
     )
     cached = load_from_cache(cache_key)
     if cached:
+        # Cached entry already contains absolute paths
         return Path(cached["video"]), Path(cached["thumb"])
 
     # -------------------------------------------------
-    # 1️⃣  Run Replicate model
+    # 2️⃣  Call Replicate (awaitable)
     # -------------------------------------------------
     prediction = await _run_replicate(prompt, seed)
     video_url = prediction["output"]
@@ -166,7 +188,7 @@ async def generate_video(
     video_path.write_bytes(video_bytes)
 
     # -------------------------------------------------
-    # 2️⃣  Optional Text‑to‑Speech (Hindi/English based on UI language)
+    # 3️⃣  Optional Text‑to‑Speech (Hindi example)
     # -------------------------------------------------
     if tts:
         tts_mp3 = video_path.with_name(video_path.stem + "_tts.mp3")
@@ -174,13 +196,13 @@ async def generate_video(
         video_path = _add_audio(video_path, tts_mp3)
 
     # -------------------------------------------------
-    # 3️⃣  Optional background music
+    # 4️⃣  Optional background music
     # -------------------------------------------------
     if bgm_path and bgm_path.is_file():
         video_path = _add_audio(video_path, bgm_path)
 
     # -------------------------------------------------
-    # 4️⃣  Optional subtitles (SRT format)
+    # 5️⃣  Optional subtitles (SRT)
     # -------------------------------------------------
     if subtitles:
         srt_path = video_path.with_name(video_path.stem + ".srt")
@@ -188,22 +210,41 @@ async def generate_video(
         video_path = _add_subtitles(video_path, srt_path)
 
     # -------------------------------------------------
-    # 5️⃣  Optional up‑scale
+    # 6️⃣  Optional up‑scale
     # -------------------------------------------------
     if upscale:
         video_path = _upscale(video_path)
 
     # -------------------------------------------------
-    # 6️⃣  Thumbnail extraction
+    # 7️⃣  Thumbnail extraction
     # -------------------------------------------------
     thumb_path = _extract_thumbnail(video_path)
 
     # -------------------------------------------------
-    # 7️⃣  Persist to DB (history)
+    # 8️⃣  Persist to DB (history table)
     # -------------------------------------------------
     with SessionLocal() as db:
-        db.add(
-            VideoHistory(
-                prompt=prompt,
-                seed=seed,
-                video
+        db_entry = VideoHistory(
+            prompt=prompt,
+            seed=seed,
+            video_path=str(video_path.resolve()),
+            thumbnail_path=str(thumb_path.resolve()),
+            created_at=datetime.utcnow(),
+        )
+        db.add(db_entry)
+        db.commit()
+
+    # -------------------------------------------------
+    # 9️⃣  Cache the successful result for future identical calls
+    # -------------------------------------------------
+    save_to_cache(
+        cache_key,
+        {"video": str(video_path.resolve()), "thumb": str(thumb_path.resolve())},
+    )
+
+    # -------------------------------------------------
+    # 10️⃣  Increment daily quota
+    # -------------------------------------------------
+    _increment_quota()
+
+    return video_path, thumb_path
