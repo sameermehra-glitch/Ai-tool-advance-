@@ -1,0 +1,44 @@
+ai-video-generator/
+│
+├─ .github/
+│   └─ workflows/
+│        └─ ci.yml
+│
+├─ .streamlit/
+│   ├─ config.toml
+│   └─ secrets.toml.example
+│
+├─ assets/
+│   └─ bgm/                     # optional background‑music .mp3 files (you can add your own)
+│
+├─ src/
+│   ├─ __init__.py
+│   ├─ config.py
+│   ├─ core/
+│   │   ├─ __init__.py
+│   │   ├─ video_service.py
+│   │   ├─ cache.py
+│   │   └─ analytics.py
+│   ├─ db/
+│   │   ├─ __init__.py
+│   │   └─ models.py
+│   └─ ui/
+│       ├─ __init__.py
+│       ├─ sidebar.py
+│       ├─ main_page.py
+│       └─ history_page.py
+│
+├─ app/
+│   └─ main.py
+│
+├─ outputs/                     # generated videos are saved here (git‑ignore)
+│
+├─ tests/
+│   ├─ __init__.py
+│   └─ test_video_service.py
+│
+├─ Dockerfile
+├─ docker-compose.yml
+├─ requirements.txt
+├─ .gitignore
+└─ README.md
